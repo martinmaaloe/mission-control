@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""mc-hook: sends one Claude Code hook event to Mission Control.
+
+Reads the hook's JSON on stdin, enriches it (account, cloud or Mac, repo, branch),
+removes what the account may not send, and POSTs it to the ingest endpoint
+(docs/mission-control/SPEC.md in martinmaaloe/toolbox).
+
+Rules it never breaks:
+- It always exits 0 and never prints anything except a session title, so Mission
+  Control can never block or slow down a session, not even when the endpoint is down.
+- Paths, tool input and output, and file contents are never sent. The work account
+  sends metadata only: no prompts, commands, messages or answers.
+
+Settings come from the plugin options (CLAUDE_PLUGIN_OPTION_ENDPOINT/_TOKEN/_KONTO) or,
+in cloud sessions without them, from MC_ENDPOINT, MC_TOKEN and MC_KONTO.
+
+Standard library only (Python 3.9+), so it runs on a Mac and in cloud containers as is.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+HTTP_TIMEOUT = 3  # seconds; hooks.json gives the hook 5
+LIMITS = {"detail": 300, "prompt": 500, "last_assistant_message": 500}
+PRIVATE_FIELDS = ("detail", "prompt", "last_assistant_message")
+WAITING_KINDS = ("permission_prompt", "idle_prompt")
+TITLE_EVENTS = ("SessionStart", "UserPromptSubmit")
+TOOL_EVENTS = ("PostToolUse", "PostToolUseFailure")
+# Sent from the hook itself, not a detached copy: Claude Code may exit right after them
+# (`claude -p`, closing a session), and its network proxy can go with it.
+END_EVENTS = ("Stop", "StopFailure", "SessionEnd")
+END_TIMEOUT = 2
+# Events after which the session no longer waits on a dialog: forget the wait marker.
+WAIT_OVER = ("UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")
+# What a permission request is about, by tool: the first of these fields that is a string.
+DETAIL_KEYS = ("command", "file_path", "notebook_path", "url", "pattern", "query", "path", "description")
+
+
+def setting(option, env):
+    return (os.environ.get("CLAUDE_PLUGIN_OPTION_" + option) or os.environ.get(env) or "").strip()
+
+
+def config():
+    endpoint = setting("ENDPOINT", "MC_ENDPOINT")
+    token = setting("TOKEN", "MC_TOKEN")
+    konto = setting("KONTO", "MC_KONTO").lower()
+    local = endpoint.startswith(("http://127.0.0.1", "http://localhost"))  # for tests only
+    if not (endpoint.startswith("https://") or local) or not token or konto not in ("privat", "arbejde"):
+        return None
+    return {"endpoint": endpoint, "token": token, "konto": konto}
+
+
+# ── Small state files: which sessions have a title, and which wait on a dialog ──
+
+def state_dir():
+    base = os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "mission-control")
+    path = os.path.join(base, "state")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def marker(kind, session_id):
+    safe = "".join(c for c in session_id if c.isalnum() or c in "-_.:")[:200]
+    return os.path.join(state_dir(), kind + "-" + safe)
+
+
+def read_marker(kind, session_id):
+    try:
+        with open(marker(kind, session_id), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write_marker(kind, session_id, text=""):
+    try:
+        with open(marker(kind, session_id), "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+
+def drop_marker(kind, session_id):
+    try:
+        os.remove(marker(kind, session_id))
+    except OSError:
+        pass
+
+
+def tidy_state(max_age=3 * 24 * 3600):
+    try:
+        now = time.time()
+        for name in os.listdir(state_dir()):
+            path = os.path.join(state_dir(), name)
+            if now - os.path.getmtime(path) > max_age:
+                os.remove(path)
+    except OSError:
+        pass
+
+
+# ── Building the event ──
+
+def git(cwd, *args):
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    try:
+        out = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True, timeout=1)
+        return out.stdout.strip() or None if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def text(value, limit):
+    if not isinstance(value, str):
+        return None
+    value = " ".join(value.split())
+    return value[:limit] or None
+
+
+def permission_detail(inp):
+    tool_input = inp.get("tool_input")
+    if isinstance(tool_input, dict):
+        for key in DETAIL_KEYS:
+            if isinstance(tool_input.get(key), str) and tool_input[key].strip():
+                return tool_input[key]
+    return None
+
+
+def build(inp, konto):
+    event = inp.get("hook_event_name")
+    session_id = inp.get("session_id")
+    if not isinstance(event, str) or not isinstance(session_id, str):
+        return None
+    cwd = inp.get("cwd") or os.getcwd()
+    out = {
+        "event": event,
+        "session_id": session_id,
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "konto": konto,
+        "remote": os.environ.get("CLAUDE_CODE_REMOTE", "").lower() == "true",
+        "repo": git(cwd, "remote", "get-url", "origin"),
+        "branch": git(cwd, "branch", "--show-current"),
+    }
+    for key in ("agent_id", "agent_type", "session_title", "source", "model", "reason", "notification_type", "tool_name"):
+        value = inp.get(key)
+        if isinstance(value, str) and value:
+            out[key] = value[:200]
+    if isinstance(inp.get("model"), dict):  # some versions send {"id": ..., "display_name": ...}
+        out["model"] = str(inp["model"].get("id") or inp["model"].get("display_name") or "")[:100] or None
+    if event == "StopFailure" and "reason" not in out:
+        for key in ("error_type", "error"):
+            if isinstance(inp.get(key), str) and len(inp[key]) <= 60:
+                out["reason"] = inp[key]
+                break
+
+    if konto == "privat":
+        if event == "UserPromptSubmit":
+            out["prompt"] = inp.get("prompt")
+        elif event == "PermissionRequest":
+            out["detail"] = permission_detail(inp)
+        elif event == "Notification":
+            kind = inp.get("notification_type")
+            if kind == "permission_prompt":
+                # The PermissionRequest just before it knows the actual command; the
+                # notification only says "Claude needs your permission to use Bash".
+                out["detail"] = read_marker("wait", session_id) or inp.get("message")
+            elif kind == "idle_prompt":
+                # Claude's last answer is usually the question it is waiting on.
+                out["detail"] = read_marker("last", session_id) or inp.get("message")
+            else:
+                out["detail"] = inp.get("message")
+        elif event == "Stop":
+            out["last_assistant_message"] = inp.get("last_assistant_message")
+        for key in PRIVATE_FIELDS:
+            if key in out:
+                out[key] = text(out[key], LIMITS[key])
+
+    return {k: v for k, v in out.items() if v is not None and v != ""}
+
+
+def post(cfg, payload, timeout=HTTP_TIMEOUT):
+    req = urllib.request.Request(
+        cfg["endpoint"],
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + cfg["token"], "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8") or "{}")
+    except Exception:
+        return None
+
+
+def send_in_background(payload, after_tool=False):
+    """Hand the payload to a detached copy of this script and return at once.
+
+    The copy lives in its own process session, so it finishes its POST even when
+    Claude Code exits right after the hook (as `claude -p` does after Stop/SessionEnd).
+    """
+    try:
+        child = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--send"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        child.stdin.write(json.dumps({"payload": payload, "after_tool": after_tool}).encode("utf-8"))
+        child.stdin.close()
+    except Exception:
+        pass
+
+
+def send_now(cfg, job):
+    """The detached copy: POST, then forget the wait once a tool event ended it."""
+    payload = job.get("payload") or {}
+    result = post(cfg, payload)
+    if job.get("after_tool") and isinstance(result, dict) and result.get("status") not in (None, "venter"):
+        drop_marker("wait", payload.get("session_id") or "")
+
+
+def handle(inp, cfg):
+    event = inp.get("hook_event_name")
+    session_id = inp.get("session_id") or ""
+
+    # Tool events matter only while the session waits on a permission dialog
+    # (they tell Mission Control the dialog was answered). Otherwise: nothing to send.
+    if event in TOOL_EVENTS and read_marker("wait", session_id) is None:
+        return
+
+    payload = build(inp, cfg["konto"])
+    if not payload:
+        return
+
+    # Remember what the next events need.
+    if event == "PermissionRequest" or (event == "Notification" and inp.get("notification_type") == "permission_prompt"):
+        if event == "PermissionRequest" or read_marker("wait", session_id) is None:
+            write_marker("wait", session_id, payload.get("detail", ""))
+    if event in WAIT_OVER:
+        drop_marker("wait", session_id)
+    if event == "Stop" and cfg["konto"] == "privat" and payload.get("last_assistant_message"):
+        write_marker("last", session_id, text(payload["last_assistant_message"], LIMITS["detail"]))
+    if event == "SessionEnd":
+        drop_marker("last", session_id)
+        drop_marker("titled", session_id)
+    if event == "SessionStart":
+        tidy_state()
+
+    needs_title = event in TITLE_EVENTS and not payload.get("session_title") and read_marker("titled", session_id) is None
+    if event in END_EVENTS:
+        post(cfg, payload, timeout=END_TIMEOUT)
+        return
+    if not needs_title:
+        # Every hook runs in the foreground (async hooks are cut off when Claude Code
+        # exits), so hand the POST to a detached copy and return at once.
+        send_in_background(payload, after_tool=event in TOOL_EVENTS)
+        return
+
+    # A title is still missing: wait (at most HTTP_TIMEOUT) for the one Mission Control suggests.
+    result = post(cfg, payload)
+    title = result.get("title") if isinstance(result, dict) else None
+    if isinstance(title, str) and title.strip():
+        write_marker("titled", session_id, title)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "sessionTitle": title.strip()}}))
+
+
+def main():
+    try:
+        cfg = config()
+        if "--send" in sys.argv:  # the detached copy started by send_in_background
+            if cfg:
+                send_now(cfg, json.loads(sys.stdin.read()))
+            return
+        if not cfg:
+            return
+        inp = json.loads(sys.stdin.read() or "{}")
+        if isinstance(inp, dict):
+            handle(inp, cfg)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)

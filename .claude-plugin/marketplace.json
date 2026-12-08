@@ -1,0 +1,12 @@
+{
+  "name": "mission-control",
+  "description": "Martins Mission Control-plugin",
+  "owner": { "name": "Martin Maaloe" },
+  "plugins": [
+    {
+      "name": "mission-control",
+      "source": "./",
+      "description": "Sender Claude Code-sessioners hændelser til Mission Control."
+    }
+  ]
+}
