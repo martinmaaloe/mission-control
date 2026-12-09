@@ -145,6 +145,25 @@ class McHook(unittest.TestCase):
         self.assertEqual(body["model"], "claude-opus-5-5")
         self.assertTrue(body["ts"].endswith("Z"))
 
+    def test_session_above_several_repositories_uses_the_first_cloned(self):
+        top = tempfile.mkdtemp()
+        for name, age in (("kara-dashboard", 50), ("kara-work-assistant", 100), ("noter", 500)):
+            path = os.path.join(top, name)
+            os.makedirs(path)
+            if name == "noter":
+                continue  # an ordinary folder, not a repository
+            subprocess.run(["git", "init", "-q", "-b", "main", path], check=True)
+            subprocess.run(["git", "-C", path, "remote", "add", "origin", "https://github.com/martinmaaloe/%s" % name], check=True)
+            stamp = time.time() - age
+            os.utime(os.path.join(path, ".git", "description"), (stamp, stamp))
+        _, sent = run("SessionStart", cwd=top)
+        self.assertEqual(sent[0]["body"]["repo"], "https://github.com/martinmaaloe/kara-work-assistant")
+        self.assertEqual(sent[0]["body"]["branch"], "main")
+        _, sent = run("SessionStart", cwd=os.path.join(top, "kara-dashboard"))  # inside one: that one
+        self.assertEqual(sent[0]["body"]["repo"], "https://github.com/martinmaaloe/kara-dashboard")
+        _, sent = run("SessionStart", cwd=os.path.join(top, "noter"))  # no repository anywhere
+        self.assertNotIn("repo", sent[0]["body"])
+
     def test_cloud_settings_from_environment(self):
         env = {
             "CLAUDE_PLUGIN_OPTION_ENDPOINT": "",

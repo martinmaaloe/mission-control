@@ -62,6 +62,10 @@ Plugins, der er installeret på en Mac, følger ikke med i cloud-sessioner. Der 
 
 Brug adressen på `functions.supabase.co` og ikke `supabase.co/functions/v1`. Så gælder netværkshemmeligheden kun Mission Control og ikke andre kald til Supabase-projektet.
 
+En cloud-session med flere repoer starter i mappen over dem. Hooket bruger så det repo, der blev klonet først, altså sessionens første repo.
+
+Miljøet gemmer resultatet af opsætningsscriptet og genbruger det i op til cirka en uge. En ny version af hooket når derfor først ud, når scriptet ændres (fx en kommentarlinje med versionsnummeret), eller når det gemte resultat udløber.
+
 ### Kendte begrænsninger
 
 - SessionEnd når ikke altid frem fra en cloud-container, fordi netværket kan være lukket, før hooket kører. Sessionen står så som "tur færdig".

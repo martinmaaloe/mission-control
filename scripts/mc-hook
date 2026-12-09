@@ -120,6 +120,27 @@ def git(cwd, *args):
         return None
 
 
+def repo_dir(cwd):
+    """The checkout an event belongs to.
+
+    Normally that is cwd. A cloud session with several repositories starts in the
+    folder above them, which is no repository itself; then it is the checkout cloned
+    first, which is the session's first (main) repository.
+    """
+    if git(cwd, "rev-parse", "--is-inside-work-tree"):
+        return cwd
+    found = []
+    try:
+        for entry in os.scandir(cwd):
+            marker_file = os.path.join(entry.path, ".git", "description")  # written once, at clone
+            if entry.is_dir() and os.path.exists(os.path.join(entry.path, ".git")):
+                cloned = os.path.getmtime(marker_file) if os.path.exists(marker_file) else float("inf")
+                found.append((cloned, entry.name, entry.path))
+    except OSError:
+        return cwd
+    return sorted(found)[0][2] if found else cwd
+
+
 def text(value, limit):
     if not isinstance(value, str):
         return None
@@ -141,7 +162,7 @@ def build(inp, konto):
     session_id = inp.get("session_id")
     if not isinstance(event, str) or not isinstance(session_id, str):
         return None
-    cwd = inp.get("cwd") or os.getcwd()
+    cwd = repo_dir(inp.get("cwd") or os.getcwd())
     out = {
         "event": event,
         "session_id": session_id,

@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Sender Claude Code-sessioners hændelser til Mission Control, så du kan se alle sessioner på tværs af konti, og hvad der venter på dig.",
   "author": { "name": "Martin Maaloe" },
   "repository": "https://github.com/martinmaaloe/mission-control",
