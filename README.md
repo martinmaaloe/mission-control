@@ -49,11 +49,23 @@ Inde i Claude Code hedder det samme `/plugin marketplace add martinmaaloe/missio
 
 ## Cloud-sessioner
 
-Pluginet kan også læse konfigurationen fra miljøvariablerne `MC_ENDPOINT`, `MC_TOKEN` og `MC_KONTO`. Det er beregnet til cloud-miljøer, hvor de ikke kan indtastes interaktivt.
+Plugins, der er installeret på en Mac, følger ikke med i cloud-sessioner. Der bliver hooket i stedet lagt ind af cloud-miljøets opsætningsscript. Hvert miljø skal have to ting:
 
-### Kendt begrænsning
+1. **Tokenet som netværkshemmelighed** for værten `<projekt>.functions.supabase.co` (type: Bearer). Sessionens proxy sætter det på hver forespørgsel, så tokenet aldrig ligger i containeren.
+2. **Et opsætningsscript**, der henter `scripts/mc-hook` og `scripts/install-cloud` og kører:
 
-I cloud-containere starter `claude -p` sin egen netværksproxy og lukker den, før SessionEnd-hooket kører. Derfor når SessionEnd ikke frem fra den slags kørsler. Stop når frem, så sessionen står som "tur færdig". På en Mac er der ingen sådan proxy, og alle hændelser kommer frem.
+   ```bash
+   python3 /opt/mission-control/install-cloud --konto privat --endpoint https://<projekt>.functions.supabase.co/mission-control-ingest
+   ```
+
+`install-cloud` skriver hooks'ene ind i containerens `~/.claude/settings.json` og bevarer alt andet i filen. Det kan køres igen uden at lave dubletter, og det afslutter altid med 0, så det aldrig kan forhindre en session i at starte.
+
+Brug adressen på `functions.supabase.co` og ikke `supabase.co/functions/v1`. Så gælder netværkshemmeligheden kun Mission Control og ikke andre kald til Supabase-projektet.
+
+### Kendte begrænsninger
+
+- SessionEnd når ikke altid frem fra en cloud-container, fordi netværket kan være lukket, før hooket kører. Sessionen står så som "tur færdig".
+- Mission Control kan ikke læse den titel, sessionen har i Claude-appen. Titlen dannes ud fra den første prompt.
 
 ## Sådan sendes der
 
@@ -63,6 +75,10 @@ De fleste hooks svarer med det samme og overlader afsendelsen til en løsreven p
 
 ```bash
 python3 tests/test_mc_hook.py
+```
+
+```bash
+python3 tests/test_install_cloud.py
 ```
 
 ```bash

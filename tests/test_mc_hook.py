@@ -91,6 +91,14 @@ class McHook(unittest.TestCase):
         _, sent = run("UserPromptSubmit", prompt="a " * 400)
         self.assertLessEqual(len(sent[0]["body"]["prompt"]), 500)
 
+    def test_machine_messages_are_not_sent_as_prompts(self):
+        for prompt in ('<agent-message from="a1">\n[Subagent hand-back] rapport', "<system-reminder>husk</system-reminder>",
+                       "  <task-notification>\nfærdig"):
+            _, sent = run("UserPromptSubmit", session_title="Har titel", prompt=prompt)
+            self.assertNotIn("prompt", sent[0]["body"], prompt)
+        _, sent = run("UserPromptSubmit", session_title="Har titel", prompt="Er 3 < 5? Og hvad med a<b>c")
+        self.assertEqual(sent[0]["body"]["prompt"], "Er 3 < 5? Og hvad med a<b>c")
+
     def test_title_is_returned_once(self):
         global reply
         reply = {"ok": True, "status": "koerer", "title": "feat: noget nyt"}

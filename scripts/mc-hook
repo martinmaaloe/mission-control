@@ -19,6 +19,7 @@ Standard library only (Python 3.9+), so it runs on a Mac and in cloud containers
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -38,6 +39,10 @@ END_TIMEOUT = 2
 # Events after which the session no longer waits on a dialog: forget the wait marker.
 WAIT_OVER = ("UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")
 # What a permission request is about, by tool: the first of these fields that is a string.
+# Claude Code also delivers machine messages as "prompts" (a subagent's report, a
+# reminder, a notification). They open with a tag such as <agent-message ...> and are
+# not something the user wrote, so they are never sent as the prompt.
+MACHINE_MESSAGE = re.compile(r"\s*<[a-z][a-z0-9_-]*[\s>]")
 DETAIL_KEYS = ("command", "file_path", "notebook_path", "url", "pattern", "query", "path", "description")
 
 
@@ -160,7 +165,9 @@ def build(inp, konto):
 
     if konto == "privat":
         if event == "UserPromptSubmit":
-            out["prompt"] = inp.get("prompt")
+            prompt = inp.get("prompt")
+            if isinstance(prompt, str) and not MACHINE_MESSAGE.match(prompt):
+                out["prompt"] = prompt
         elif event == "PermissionRequest":
             out["detail"] = permission_detail(inp)
         elif event == "Notification":

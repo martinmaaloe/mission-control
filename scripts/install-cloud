@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""install-cloud: turns Mission Control on in a Claude Code cloud container.
+
+Cloud sessions do not get the plugins installed on a Mac, so the environment's
+setup script fetches mc-hook and runs this once per container:
+
+    python3 install-cloud --konto privat --endpoint https://.../mission-control-ingest
+
+It adds the Mission Control hooks to ~/.claude/settings.json (which the session
+reads) and keeps everything else in that file. Running it again replaces its own
+entries, so it is safe to repeat.
+
+The token is not stored here. Save it as a network secret for the endpoint's host
+in the environment; the session's proxy then puts it on each request, and the
+placeholder below never reaches Mission Control.
+
+Standard library only. Always exits 0, so it can never stop a session from starting.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import sys
+
+EVENTS = (
+    "SessionStart", "UserPromptSubmit", "Notification", "PermissionRequest",
+    "SubagentStart", "SubagentStop", "PostToolUse", "PostToolUseFailure",
+    "Stop", "StopFailure", "SessionEnd",
+)
+MARK = "mc-hook"  # how this script recognises its own entries
+PLACEHOLDER_TOKEN = "sat-af-proxyen"  # replaced by the environment's network secret
+
+
+def install(settings_path, hook_path, endpoint, konto):
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+
+    command = "MC_ENDPOINT=%s MC_KONTO=%s MC_TOKEN=%s python3 %s" % (
+        shlex.quote(endpoint), shlex.quote(konto), PLACEHOLDER_TOKEN, shlex.quote(hook_path))
+    for event in EVENTS:
+        groups = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        kept = [g for g in groups if MARK not in json.dumps(g)]
+        kept.append({"hooks": [{"type": "command", "command": command, "timeout": 5}]})
+        hooks[event] = kept
+    settings["hooks"] = hooks
+
+    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+    with open(settings_path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = argparse.ArgumentParser(description="Turn Mission Control on in a cloud container.")
+    p.add_argument("--konto", required=True, choices=["privat", "arbejde"])
+    p.add_argument("--endpoint", required=True, help="https address of the ingest function")
+    p.add_argument("--hook", default=os.path.join(here, "mc-hook"), help="path to mc-hook")
+    p.add_argument("--settings", default=os.path.join(os.path.expanduser("~"), ".claude", "settings.json"))
+    args = p.parse_args()
+    if not args.endpoint.startswith("https://"):
+        print("mission-control: endpoint must start with https://, nothing installed")
+        return
+    if not os.path.isfile(args.hook):
+        print("mission-control: %s not found, nothing installed" % args.hook)
+        return
+    install(args.settings, os.path.abspath(args.hook), args.endpoint, args.konto)
+    print("mission-control: hooks installed for konto %s" % args.konto)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit as e:  # argparse errors: report, but never fail the setup script
+        if e.code not in (0, None):
+            print("mission-control: wrong arguments, nothing installed")
+    except Exception as e:
+        print("mission-control: not installed (%s)" % e)
+    sys.exit(0)
