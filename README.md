@@ -17,11 +17,13 @@ Kun for kontoen `privat` sendes også korte tekster: din prompt, hvad der skal g
 
 Kontoen `arbejde` sender kun metadata, aldrig prompts, kommandoer eller svar.
 
+På en computer følger pluginets indstillinger maskinen og ikke Claude-kontoen. Hooket tjekker derfor ved hver hændelse, hvilken konto Claude Code er logget ind med, og sender kun som `privat`, mens det er den private konto (feltet `privat_email`). Er en anden konto logget ind, eller kan kontoen ikke aflæses, sendes intet. Er feltet `token_arbejde` udfyldt, sendes der i stedet kun metadata med arbejds-tokenet.
+
 Disse sendes aldrig: stier (`cwd`, `transcript_path`), `tool_input` og `tool_response`.
 
 Pluginet sætter også sessionens titel ud fra Mission Control, hvis sessionen ikke selv har en.
 
-Hooket kræver kun `python3` (3.9+, standardbiblioteket). Det skriver aldrig noget ud og afslutter altid med 0, så en fejl hos Mission Control aldrig forstyrrer en session.
+Hooket kræver kun `python3` (3.9+, standardbiblioteket). Det skriver aldrig noget ud (ud over titlen og en påmindelse, hvis `privat_email` mangler) og afslutter altid med 0, så en fejl hos Mission Control aldrig forstyrrer en session.
 
 ## Installation
 
@@ -37,13 +39,25 @@ claude plugin marketplace add martinmaaloe/mission-control
 claude plugin install mission-control@mission-control
 ```
 
-Du bliver spurgt om tre værdier:
+Du bliver spurgt om disse værdier:
 
 | Felt | Værdi |
 | --- | --- |
 | endpoint | `https://<projekt>.supabase.co/functions/v1/mission-control-ingest` |
 | token | kontoens token fra din password manager (gemmes i nøgleringen) |
 | konto | `privat` eller `arbejde` |
+| privat_email | e-mailen på din private Claude-konto (kræves, når konto er `privat`) |
+| token_arbejde | valgfrit: arbejds-tokenet, hvis arbejdskontoen bruges på samme computer |
+
+Værdierne kan ændres senere under `/plugin` → Installed → mission-control → Configure options.
+
+### To konti på samme computer
+
+Med konto `privat` og `privat_email` udfyldt sendes der kun, mens den private konto er logget ind. Kontoen aflæses to steder: det, appen der startede Claude Code oplyser, og Claude Codes eget login i `~/.claude.json`. Begge skal pege på den private konto. Er de uenige, sendes intet.
+
+Har de to konti samme e-mail, så skriv den private kontos organisations-id (`organizationUuid` i `~/.claude.json`) i feltet i stedet for e-mailen.
+
+En computer, der kun bruges til arbejde, sættes op med konto `arbejde` og arbejds-tokenet i feltet `token`.
 
 Inde i Claude Code hedder det samme `/plugin marketplace add martinmaaloe/mission-control` og `/plugin install mission-control@mission-control`.
 

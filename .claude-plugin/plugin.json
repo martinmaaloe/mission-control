@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Sender Claude Code-sessioners hændelser til Mission Control, så du kan se alle sessioner på tværs af konti, og hvad der venter på dig.",
   "author": { "name": "Martin Maaloe" },
   "repository": "https://github.com/martinmaaloe/mission-control",
@@ -25,6 +25,17 @@
       "description": "Hvilken Claude-konto denne opsætning hører til. Arbejdskontoen sender kun metadata.",
       "options": ["privat", "arbejde"],
       "required": true
+    },
+    "privat_email": {
+      "type": "string",
+      "title": "Privat kontos e-mail",
+      "description": "E-mailen på din private Claude-konto. Kun mens den konto er logget ind, sendes der som privat. Er en anden konto logget ind, sendes intet (eller kun metadata, hvis arbejds-tokenet er udfyldt)."
+    },
+    "token_arbejde": {
+      "type": "string",
+      "title": "Arbejds-token (valgfrit)",
+      "description": "Kun hvis du også bruger arbejdskontoen på denne computer og vil have dens sessioner med som metadata. Lad feltet stå tomt for ikke at sende noget fra andre konti.",
+      "sensitive": true
     }
   }
 }

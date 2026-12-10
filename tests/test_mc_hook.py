@@ -39,14 +39,29 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 ENDPOINT = "http://127.0.0.1:%d/ingest" % server.server_port
 
 
+def home(email=None, org=None):
+    """A home folder where Claude Code is logged in as this account (or as nobody)."""
+    path = tempfile.mkdtemp()
+    if email:
+        with open(os.path.join(path, ".claude.json"), "w", encoding="utf-8") as f:
+            json.dump({"oauthAccount": {"emailAddress": email, "organizationUuid": org or "org-" + email}}, f)
+    return path
+
+
+PRIVATE_HOME = home("martin@privat.example", "org-privat")
+WORK_HOME = home("martin@arbejde.example", "org-arbejde")
+WORK_TOKEN = "work-token-1234567890"
+
+
 def run(event, konto="privat", env=None, **fields):
     data = tempfile.mkdtemp() if env is None or "CLAUDE_PLUGIN_DATA" not in env else env["CLAUDE_PLUGIN_DATA"]
     e = {
         "PATH": os.environ["PATH"],
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "HOME": PRIVATE_HOME,
         "CLAUDE_PLUGIN_OPTION_ENDPOINT": ENDPOINT,
         "CLAUDE_PLUGIN_OPTION_TOKEN": "test-token-1234567890",
         "CLAUDE_PLUGIN_OPTION_KONTO": konto,
+        "CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL": "Martin@Privat.example",
         "CLAUDE_PLUGIN_DATA": data,
     }
     e.update(env or {})
@@ -86,6 +101,54 @@ class McHook(unittest.TestCase):
         self.assertNotIn("last_assistant_message", sent[0]["body"])
         _, sent = run("Notification", konto="arbejde", notification_type="idle_prompt", message="x")
         self.assertNotIn("detail", sent[0]["body"])
+
+    def test_another_account_on_the_same_computer_sends_nothing(self):
+        env = {"HOME": WORK_HOME, "CLAUDE_PLUGIN_DATA": tempfile.mkdtemp()}
+        for event, fields in (("SessionStart", {}), ("UserPromptSubmit", {"prompt": "fortroligt"}),
+                              ("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "secret"}}),
+                              ("Notification", {"notification_type": "permission_prompt", "message": "x"}),
+                              ("Stop", {"last_assistant_message": "fortroligt"}), ("SessionEnd", {})):
+            p, sent = run(event, env=env, **fields)
+            self.assertEqual((p.returncode, p.stdout, sent), (0, "", []), event)
+
+    def test_another_account_with_a_work_token_sends_metadata_only(self):
+        env = {"HOME": WORK_HOME, "CLAUDE_PLUGIN_OPTION_TOKEN_ARBEJDE": WORK_TOKEN}
+        _, sent = run("UserPromptSubmit", env=env, prompt="fortroligt")
+        self.assertEqual(sent[0]["auth"], "Bearer " + WORK_TOKEN)
+        self.assertEqual(sent[0]["body"]["konto"], "arbejde")
+        self.assertNotIn("prompt", sent[0]["body"])
+        _, sent = run("Stop", env=env, last_assistant_message="fortroligt")
+        self.assertNotIn("last_assistant_message", sent[0]["body"])
+        _, sent = run("UserPromptSubmit", env={"CLAUDE_PLUGIN_OPTION_TOKEN_ARBEJDE": WORK_TOKEN}, prompt="privat igen")
+        self.assertEqual(sent[0]["auth"], "Bearer test-token-1234567890")  # the private account: as before
+        self.assertEqual(sent[0]["body"]["prompt"], "privat igen")
+
+    def test_an_account_that_cannot_be_told_is_not_private(self):
+        for env in ({"HOME": home()},  # nobody logged in
+                    {"CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL": ""},  # the private account is not named
+                    {"CLAUDE_CODE_USER_EMAIL": "martin@arbejde.example"},  # the app says work, the login says private
+                    {"HOME": WORK_HOME, "CLAUDE_CODE_USER_EMAIL": "martin@privat.example"}):  # and the other way round
+            p, sent = run("UserPromptSubmit", env=env, prompt="hej")
+            self.assertEqual((p.stdout, sent), ("", []), env)
+
+    def test_the_private_account_by_app_login_or_organisation(self):
+        _, sent = run("UserPromptSubmit", env={"HOME": home(), "CLAUDE_CODE_USER_EMAIL": "martin@privat.example"}, prompt="hej")
+        self.assertEqual(sent[0]["body"]["prompt"], "hej")
+        _, sent = run("UserPromptSubmit", env={"CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL": "ORG-privat"}, prompt="hej")
+        self.assertEqual(sent[0]["body"]["konto"], "privat")
+        other = home("martin@privat.example", "org-arbejde")  # same e-mail, the work organisation
+        _, sent = run("UserPromptSubmit", env={"HOME": other, "CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL": "org-privat"}, prompt="hej")
+        self.assertEqual(sent, [])
+        config_dir = home("martin@privat.example")  # CLAUDE_CONFIG_DIR wins over the home folder
+        _, sent = run("UserPromptSubmit", env={"HOME": WORK_HOME, "CLAUDE_CONFIG_DIR": config_dir}, prompt="hej")
+        self.assertEqual(sent[0]["body"]["prompt"], "hej")
+
+    def test_hint_at_session_start_until_the_private_account_is_named(self):
+        p, sent = run("SessionStart", env={"CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL": ""}, source="startup")
+        self.assertIn("Mission Control", json.loads(p.stdout)["systemMessage"])
+        self.assertEqual(sent, [])
+        p, _ = run("SessionStart", env={"HOME": WORK_HOME}, source="startup")  # named, another account: quiet
+        self.assertEqual(p.stdout, "")
 
     def test_private_content_is_truncated(self):
         _, sent = run("UserPromptSubmit", prompt="a " * 400)
@@ -176,6 +239,12 @@ class McHook(unittest.TestCase):
         _, sent = run("Stop", env=env)
         self.assertEqual(sent[0]["auth"], "Bearer cloud-token-1234567890")
         self.assertEqual(sent[0]["body"]["konto"], "arbejde")
+        # A cloud environment belongs to one account: privat needs no e-mail there.
+        cloud = dict(env, MC_KONTO="privat", CLAUDE_CODE_REMOTE="true", CLAUDE_PLUGIN_OPTION_PRIVAT_EMAIL="", HOME=home())
+        _, sent = run("UserPromptSubmit", env=cloud, session_title="Har titel", prompt="hej fra cloud")
+        self.assertEqual(sent[0]["body"]["prompt"], "hej fra cloud")
+        _, sent = run("UserPromptSubmit", env=dict(cloud, CLAUDE_CODE_REMOTE=""), prompt="hej")  # the same on a computer
+        self.assertEqual(sent, [])
 
     def test_silent_and_zero_when_unconfigured_or_down(self):
         p, sent = run("Stop", env={"CLAUDE_PLUGIN_OPTION_TOKEN": ""})

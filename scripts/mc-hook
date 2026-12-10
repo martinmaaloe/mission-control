@@ -6,13 +6,17 @@ removes what the account may not send, and POSTs it to the ingest endpoint
 (docs/mission-control/SPEC.md in martinmaaloe/toolbox).
 
 Rules it never breaks:
-- It always exits 0 and never prints anything except a session title, so Mission
-  Control can never block or slow down a session, not even when the endpoint is down.
+- It always exits 0 and never prints anything except a session title (and one setup
+  hint), so Mission Control can never block or slow down a session, not even when the
+  endpoint is down.
 - Paths, tool input and output, and file contents are never sent. The work account
   sends metadata only: no prompts, commands, messages or answers.
+- On a computer, content is sent only while the private account is the one logged in.
+  Any other account, or one that cannot be told, is never sent as privat.
 
-Settings come from the plugin options (CLAUDE_PLUGIN_OPTION_ENDPOINT/_TOKEN/_KONTO) or,
-in cloud sessions without them, from MC_ENDPOINT, MC_TOKEN and MC_KONTO.
+Settings come from the plugin options (CLAUDE_PLUGIN_OPTION_ENDPOINT/_TOKEN/_KONTO/
+_PRIVAT_EMAIL/_TOKEN_ARBEJDE) or, in cloud sessions without them, from MC_ENDPOINT,
+MC_TOKEN and MC_KONTO.
 
 Standard library only (Python 3.9+), so it runs on a Mac and in cloud containers as is.
 """
@@ -38,11 +42,13 @@ END_EVENTS = ("Stop", "StopFailure", "SessionEnd")
 END_TIMEOUT = 2
 # Events after which the session no longer waits on a dialog: forget the wait marker.
 WAIT_OVER = ("UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")
-# What a permission request is about, by tool: the first of these fields that is a string.
 # Claude Code also delivers machine messages as "prompts" (a subagent's report, a
 # reminder, a notification). They open with a tag such as <agent-message ...> and are
 # not something the user wrote, so they are never sent as the prompt.
 MACHINE_MESSAGE = re.compile(r"\s*<[a-z][a-z0-9_-]*[\s>]")
+HINT = ("Mission Control sender intet fra denne computer endnu: skriv din private Claude-kontos "
+        "e-mail i pluginets indstillinger (/plugin, Installed, mission-control, Configure options).")
+# What a permission request is about, by tool: the first of these fields that is a string.
 DETAIL_KEYS = ("command", "file_path", "notebook_path", "url", "pattern", "query", "path", "description")
 
 
@@ -50,14 +56,58 @@ def setting(option, env):
     return (os.environ.get("CLAUDE_PLUGIN_OPTION_" + option) or os.environ.get(env) or "").strip()
 
 
+def on_a_computer():
+    """True unless this is a cloud container set up by install-cloud (MC_* settings).
+
+    A cloud environment belongs to one account. A computer does not: the plugin's
+    settings follow the machine, and Claude Code can be logged in with any account.
+    """
+    return bool(os.environ.get("CLAUDE_PLUGIN_OPTION_TOKEN")) or os.environ.get("CLAUDE_CODE_REMOTE", "").lower() != "true"
+
+
+def logged_in():
+    """The account Claude Code runs as, per source: e-mail and organisation id, lower-cased.
+
+    Two sources: the app that started Claude Code (environment) and Claude Code's own
+    login (.claude.json). A source that names no account is left out.
+    """
+    sources = [[os.environ.get("CLAUDE_CODE_USER_EMAIL"), os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")]]
+    try:
+        base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~")
+        with open(os.path.join(base, ".claude.json"), encoding="utf-8") as f:
+            account = json.load(f).get("oauthAccount") or {}
+        sources.append([account.get("emailAddress"), account.get("organizationUuid")])
+    except (OSError, ValueError, AttributeError):
+        pass
+    named = [{v.strip().lower() for v in ids if isinstance(v, str) and v.strip()} for ids in sources]
+    return [ids for ids in named if ids]
+
+
+def is_private_account(private_id):
+    """Only when every source that names an account names the private one. Unknown is not private."""
+    sources = logged_in()
+    return bool(private_id) and bool(sources) and all(private_id in ids for ids in sources)
+
+
 def config():
     endpoint = setting("ENDPOINT", "MC_ENDPOINT")
     token = setting("TOKEN", "MC_TOKEN")
     konto = setting("KONTO", "MC_KONTO").lower()
+    if konto == "privat" and on_a_computer() and not is_private_account(setting("PRIVAT_EMAIL", "MC_PRIVAT_EMAIL").lower()):
+        # Another account is logged in, or it cannot be told: never as privat. Metadata
+        # only with the work token if there is one, otherwise nothing at all.
+        konto, token = "arbejde", setting("TOKEN_ARBEJDE", "MC_TOKEN_ARBEJDE")
     local = endpoint.startswith(("http://127.0.0.1", "http://localhost"))  # for tests only
     if not (endpoint.startswith("https://") or local) or not token or konto not in ("privat", "arbejde"):
         return None
     return {"endpoint": endpoint, "token": token, "konto": konto}
+
+
+def setup_hint(inp):
+    """Say at session start that nothing is sent until the private account is named."""
+    if (inp.get("hook_event_name") == "SessionStart" and setting("KONTO", "MC_KONTO").lower() == "privat"
+            and on_a_computer() and setting("TOKEN", "MC_TOKEN") and not setting("PRIVAT_EMAIL", "MC_PRIVAT_EMAIL")):
+        print(json.dumps({"systemMessage": HINT}))
 
 
 # ── Small state files: which sessions have a title, and which wait on a dialog ──
@@ -305,11 +355,13 @@ def main():
             if cfg:
                 send_now(cfg, json.loads(sys.stdin.read()))
             return
-        if not cfg:
-            return
         inp = json.loads(sys.stdin.read() or "{}")
-        if isinstance(inp, dict):
+        if not isinstance(inp, dict):
+            return
+        if cfg:
             handle(inp, cfg)
+        else:
+            setup_hint(inp)
     except Exception:
         pass
 
